@@ -5,12 +5,13 @@ import io.github.mumu12641.dolphin.model.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.io.IOException
 import java.io.File
+import java.io.IOException
 
 enum class BookingOutcome { SUCCESS, FAILED, ABORT }
 
@@ -31,12 +32,63 @@ object BookingService {
         username: String,
         password: String,
         scheduleTime: String
+    ): Flow<BookingEvent> = start(
+        venueId = venueId,
+        startTime = startTime,
+        priorityList = priorityList,
+        username = username,
+        password = password,
+        scheduleTime = scheduleTime,
+        runtimeProvider = { findBookingRuntime(System.getProperty("compose.application.resources.dir")) }
+    )
+
+    internal fun start(
+        venueId: String,
+        startTime: String,
+        priorityList: String,
+        username: String,
+        password: String,
+        scheduleTime: String,
+        runtimeProvider: () -> BookingRuntime
     ): Flow<BookingEvent> {
         stopRequested = false
         return flow {
             try {
-                val runtime = findBookingRuntime(System.getProperty("compose.application.resources.dir"))
-                val command = listOf(
+                val runtime = runtimeProvider()
+                if (stopRequested) {
+                    emit(BookingEvent.Message(LogEntry("预约程序已停止。", emoji = "🛑")))
+                    emit(BookingEvent.Finished(BookingOutcome.ABORT))
+                    return@flow
+                }
+
+                emit(BookingEvent.Message(LogEntry("正在运行预检测试（含实网测试）…", emoji = "🧪")))
+                val preflightCommand = listOf(
+                    runtime.python.absolutePath,
+                    "-I", "-u", runtime.preflightScript.absolutePath
+                )
+                val preflightStatus = runPythonProcess(
+                    runtime = runtime,
+                    command = preflightCommand,
+                    username = username,
+                    password = password
+                )
+                if (stopRequested) {
+                    emit(BookingEvent.Message(LogEntry("预约程序已停止。", emoji = "🛑")))
+                    emit(BookingEvent.Finished(BookingOutcome.ABORT))
+                    return@flow
+                }
+                if (preflightStatus != 0) {
+                    emit(
+                        BookingEvent.Message(
+                            LogEntry("预检测试未通过（退出码 $preflightStatus），已取消本次预约", LogLevel.ERROR, emoji = "❌")
+                        )
+                    )
+                    emit(BookingEvent.Finished(BookingOutcome.FAILED))
+                    return@flow
+                }
+                emit(BookingEvent.Message(LogEntry("预检测试全部通过，正在启动预约程序…", emoji = "✅")))
+
+                val bookingCommand = listOf(
                     runtime.python.absolutePath,
                     "-I", "-u", runtime.script.absolutePath,
                     "--cdbh", venueId,
@@ -51,43 +103,15 @@ object BookingService {
                     emit(BookingEvent.Finished(BookingOutcome.ABORT))
                     return@flow
                 }
-                val processBuilder = ProcessBuilder(command)
-                processBuilder.directory(runtime.root)
-                processBuilder.redirectErrorStream(true)
-                processBuilder.environment().apply {
-                    remove("PYTHONHOME")
-                    remove("PYTHONPATH")
-                    remove("PYTHONUSERBASE")
-                    put("PYTHONUTF8", "1")
-                    put("PYTHONIOENCODING", "utf-8")
-                    put("DOLPHIN_CREDENTIALS_STDIN", "1")
-                    put("BOOKING_LOG_DIR", File(System.getProperty("user.home"), "Dolphin/logs").absolutePath)
-                }
-                val running = processBuilder.start()
-                process = running
-                if (stopRequested) running.destroyForcibly()
-                try {
-                    running.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                        writer.appendLine(Json.encodeToString(mapOf("username" to username, "password" to password)))
+                val status = runPythonProcess(
+                    runtime = runtime,
+                    command = bookingCommand,
+                    username = username,
+                    password = password,
+                    onStarted = {
+                        emit(BookingEvent.Message(LogEntry("预约程序已启动", emoji = "🚀")))
                     }
-                } catch (error: IOException) {
-                    if (running.isAlive && !stopRequested) throw error
-                }
-                emit(
-                    BookingEvent.Message(
-                        LogEntry("预约程序已启动", emoji = "🚀")
-                    )
                 )
-                val parser = BookingOutputParser()
-                running.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                    lines.forEach { line ->
-                        parser.parse(line)?.let { entry ->
-                            val safeMessage = if (password.isEmpty()) entry.message else entry.message.replace(password, "••••")
-                            emit(BookingEvent.Message(entry.copy(message = safeMessage)))
-                        }
-                    }
-                }
-                val status = running.waitFor()
                 val outcome = when {
                     stopRequested -> BookingOutcome.ABORT
                     status == 0 -> BookingOutcome.SUCCESS
@@ -114,6 +138,53 @@ object BookingService {
                 process = null
             }
         }.flowOn(Dispatchers.IO)
+    }
+
+    private suspend fun FlowCollector<BookingEvent>.runPythonProcess(
+        runtime: BookingRuntime,
+        command: List<String>,
+        username: String,
+        password: String,
+        onStarted: (suspend () -> Unit)? = null
+    ): Int {
+        val processBuilder = ProcessBuilder(command)
+        processBuilder.directory(runtime.root)
+        processBuilder.redirectErrorStream(true)
+        processBuilder.environment().apply {
+            remove("PYTHONHOME")
+            remove("PYTHONPATH")
+            remove("PYTHONUSERBASE")
+            put("PYTHONUTF8", "1")
+            put("PYTHONIOENCODING", "utf-8")
+            put("DOLPHIN_CREDENTIALS_STDIN", "1")
+            put("BOOKING_LOG_DIR", File(System.getProperty("user.home"), "Dolphin/logs").absolutePath)
+        }
+        val running = processBuilder.start()
+        process = running
+        try {
+            if (stopRequested) running.destroyForcibly()
+            try {
+                running.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    writer.appendLine(Json.encodeToString(mapOf("username" to username, "password" to password)))
+                }
+            } catch (error: IOException) {
+                if (running.isAlive && !stopRequested) throw error
+            }
+            onStarted?.invoke()
+            val parser = BookingOutputParser()
+            running.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.forEach { line ->
+                    parser.parse(line)?.let { entry ->
+                        val safeMessage = if (password.isEmpty()) entry.message else entry.message.replace(password, "••••")
+                        emit(BookingEvent.Message(entry.copy(message = safeMessage)))
+                    }
+                }
+            }
+            return running.waitFor()
+        } finally {
+            if (running.isAlive) running.destroyForcibly()
+            if (process === running) process = null
+        }
     }
 
     fun stop() {

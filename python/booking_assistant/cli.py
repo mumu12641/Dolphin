@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import random
 import sys
 from collections.abc import Sequence
 from contextlib import closing
@@ -23,6 +24,7 @@ from .errors import (
     AuthenticationError,
     BookingAssistantError,
     ConfigurationError,
+    RateLimitError,
 )
 from .logging import (
     configure_logging,
@@ -35,6 +37,9 @@ from .scheduler import next_run_at, wait_until
 from .workflow import BookingWorkflow
 
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+# Two accounts on one machine would otherwise reach the site in the same
+# instant and trip its rate limiter; each run picks its own offset.
+_LOGIN_JITTER_SECONDS = 5.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,6 +70,10 @@ def _configure_console_encoding() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, OSError):
                 pass
+
+
+def _captcha_dir() -> str:
+    return os.path.join(os.environ.get("BOOKING_LOG_DIR") or "logs", "captcha")
 
 
 def _log_run_config(
@@ -111,7 +120,7 @@ def _credentials(args: argparse.Namespace) -> Credentials:
 def _login_and_check(session: requests.Session, config: BookingConfig,
                      credentials: Credentials, logger: logging.Logger) -> None:
     started = datetime.now()
-    HustAuthenticator(session, logger).login(credentials)
+    HustAuthenticator(session, logger, captcha_dir=_captcha_dir()).login(credentials)
     BookingSiteClient(session, logger).check_account_access(config)
     logger.info("登录及账号检查耗时 %.2f 秒", (datetime.now() - started).total_seconds(),
                 extra={"emoji": "⏱️"})
@@ -128,6 +137,10 @@ def _cas_login_page_forbidden(error: AuthenticationError) -> bool:
         and request.method == "GET"
         and request.url.partition("?")[0] == CAS_LOGIN_URL
     )
+
+
+def _booking_landing_rate_limited(error: AuthenticationError) -> bool:
+    return str(error) == "预约系统消费登录票据失败：HTTP 429"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -170,10 +183,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_http_responses(startup_session, logger)
                 _login_and_check(startup_session, config, credentials, logger)
         except AuthenticationError as exc:
-            if args.check_account or not _cas_login_page_forbidden(exc):
+            if args.check_account:
+                raise
+            if _cas_login_page_forbidden(exc):
+                logger.warning(
+                    "统一认证登录页返回 HTTP 403，启动时无法检查预约资格。将按原计划定时登录。",
+                    extra={"emoji": "⚠️"},
+                )
+            elif _booking_landing_rate_limited(exc):
+                logger.warning(
+                    "预约系统登录落地页重试后仍触发限流（HTTP 429），启动时无法检查预约资格。将按原计划定时登录并继续预约。",
+                    extra={"emoji": "⚠️"},
+                )
+            else:
+                raise
+        except RateLimitError:
+            if args.check_account:
                 raise
             logger.warning(
-                "统一认证登录页返回 HTTP 403，启动时无法检查预约资格。将按原计划定时登录。",
+                "账号资格检查重试后仍触发限流（HTTP 429），启动时无法确认预约资格。将按原计划定时登录并继续预约。",
                 extra={"emoji": "⚠️"},
             )
         if args.check_account:
@@ -184,14 +212,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_http_responses(session, logger)
         # A fresh session matters, but authentication at the exact release time
         # would lose several seconds. Authenticate shortly beforehand instead.
-        login_at = target - timedelta(seconds=30)
+        jitter = random.uniform(0, _LOGIN_JITTER_SECONDS)
+        login_at = target - timedelta(seconds=30) + timedelta(seconds=jitter)
         logger.info(
-            "计划登录时间：%s（开抢前 30 秒）", login_at.strftime(_STAMP_FORMAT),
+            "计划登录时间：%s（开抢前 %.1f 秒，含 %.1f 秒随机抖动）",
+            login_at.strftime(_STAMP_FORMAT),
+            (target - login_at).total_seconds(),
+            jitter,
             extra={"emoji": "🔐"},
         )
         wait_until(login_at)
         login_started = datetime.now()
-        HustAuthenticator(session, logger).login(credentials)
+        HustAuthenticator(session, logger, captcha_dir=_captcha_dir()).login(credentials)
         logger.info(
             "登录阶段耗时 %.2f 秒",
             (datetime.now() - login_started).total_seconds(),

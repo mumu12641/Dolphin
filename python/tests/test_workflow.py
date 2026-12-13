@@ -55,7 +55,7 @@ class WorkflowTests(TestCase):
         client = FakeClient()
 
         with self.assertLogs(self.logger, level=logging.INFO) as captured:
-            outcome = BookingWorkflow(config(), client, self.logger).run()  # type: ignore[arg-type]
+            outcome = BookingWorkflow(config(), client, self.logger, sleep=lambda _: None).run()  # type: ignore[arg-type]
 
         self.assertTrue(all(getattr(record, "emoji", "") for record in captured.records))
         self.assertGreater(
@@ -71,14 +71,29 @@ class WorkflowTests(TestCase):
         client = FakeClient(payment_error=True)
 
         with self.assertRaises(PaymentError):
-            BookingWorkflow(config(), client, self.logger).run()  # type: ignore[arg-type]
+            BookingWorkflow(config(), client, self.logger, sleep=lambda _: None).run()  # type: ignore[arg-type]
 
         self.assertEqual(client.created, ["295", "134"])
         self.assertEqual(len(client.paid), 1)
 
-    def test_pays_only_after_the_order_is_created(self) -> None:
+    def test_waits_before_paying_after_the_order_is_created(self) -> None:
+        delays: list[float] = []
         client = FakeClient()
 
-        BookingWorkflow(config(), client, self.logger).run()  # type: ignore[arg-type]
+        BookingWorkflow(
+            config(), client, self.logger, sleep=delays.append
+        ).run()  # type: ignore[arg-type]
 
+        self.assertEqual(delays, [1.0])
         self.assertEqual(client.events, ["create:295", "create:134", "pay"])
+
+    def test_no_extra_wait_after_an_ambiguous_payment(self) -> None:
+        delays: list[float] = []
+        client = FakeClient(payment_error=True)
+
+        with self.assertRaises(PaymentError):
+            BookingWorkflow(
+                config(), client, self.logger, sleep=delays.append
+            ).run()  # type: ignore[arg-type]
+
+        self.assertEqual(delays, [1.0])

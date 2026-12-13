@@ -9,14 +9,16 @@ import re
 import sys
 import time
 from base64 import b64decode, b64encode
+from collections.abc import Callable
+from datetime import datetime
 from html import unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-import requests
 from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
+
 from .captcha import solve_captcha
 from .config import Credentials
 from .errors import AuthenticationError
@@ -70,11 +72,28 @@ def _response_json(response: Any) -> dict[str, Any]:
 
 
 class HustAuthenticator:
-    def __init__(self, session: Any, logger: logging.Logger, timeout: float = 20) -> None:
+    def __init__(
+        self,
+        session: Any,
+        logger: logging.Logger,
+        timeout: float = 20,
+        *,
+        landing_attempts: int = 3,
+        landing_retry_delay: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
+        captcha_dir: str | None = None,
+    ) -> None:
         prefer_ipv4()
         self._session = session
         self._logger = logger
         self._timeout = timeout
+        # The booking site answers 429 when two runs authenticate at once. The
+        # ticket is already consumed by then, so retries reuse the landing URL
+        # without it rather than replaying a single-use ticket.
+        self._landing_attempts = max(1, landing_attempts)
+        self._landing_retry_delay = landing_retry_delay
+        self._sleep = sleep
+        self._captcha_dir = captcha_dir
 
     def login(self, credentials: Credentials) -> None:
         """Authenticate in-place; credentials and cookies are never logged."""
@@ -162,6 +181,24 @@ class HustAuthenticator:
                 tessdata_path=tessdata_path,
                 logger=self._logger,
             )
+            self._logger.debug(
+                "验证码 OCR 结果：%s", captcha or "(空)", extra={"emoji": "🔤"}
+            )
+            if self._captcha_dir:
+                try:
+                    saved = _save_captcha(
+                        self._captcha_dir, captcha_response.content, captcha
+                    )
+                    self._logger.info(
+                        "验证码已保存：%s（OCR=%s）",
+                        saved,
+                        captcha or "(空)",
+                        extra={"emoji": "💾"},
+                    )
+                except OSError as exc:
+                    self._logger.warning(
+                        "验证码保存失败：%s", exc, extra={"emoji": "⚠️"}
+                    )
             if not captcha:
                 raise AuthenticationError("验证码识别失败")
 
@@ -194,9 +231,6 @@ class HustAuthenticator:
             )
             if not location:
                 message = _login_error_message(response.text)
-                if message:
-                    for value in (credentials.username, credentials.password, captcha, nonce, execution):
-                        message = message.replace(value, "[已隐藏]")
                 raise AuthenticationError(message or "统一认证拒绝了登录请求")
 
             stage = "预约系统消费登录票据"
@@ -213,6 +247,26 @@ class HustAuthenticator:
                 allow_redirects=True,
                 timeout=self._timeout,
             )
+            for attempt in range(1, self._landing_attempts):
+                if landing_page.status_code != 429:
+                    break
+                retry_url = getattr(landing_page, "url", None) or urljoin(
+                    CAS_LOGIN_URL, location
+                )
+                self._logger.warning(
+                    "预约系统限流（HTTP 429，第 %d/%d 次），%.1f 秒后重试",
+                    attempt,
+                    self._landing_attempts,
+                    self._landing_retry_delay,
+                    extra={"emoji": "🚦"},
+                )
+                self._sleep(self._landing_retry_delay)
+                landing_page = self._session.get(
+                    retry_url,
+                    headers=headers,
+                    allow_redirects=True,
+                    timeout=self._timeout,
+                )
             self._logger.info(
                 "预约系统响应：HTTP %d，最终路径 %s，耗时 %s",
                 landing_page.status_code,
@@ -259,13 +313,21 @@ class HustAuthenticator:
                 elapsed_ms(started),
                 extra={"emoji": "💥"},
             )
-            status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
-            reason = f"HTTP {status}" if status is not None else type(exc).__name__
-            raise AuthenticationError(f"登录请求失败（{stage}）：{reason}") from exc
+            raise AuthenticationError(f"登录请求失败: {exc}") from exc
 
         self._logger.info(
             "登录成功，统一认证耗时 %s", elapsed_ms(started), extra={"emoji": "🔓"}
         )
+
+
+def _save_captcha(directory: str, content: bytes, text: str) -> Path:
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    label = re.sub(r"[^0-9A-Za-z]", "", text) or "empty"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    path = target / f"{stamp}-{label}.gif"
+    path.write_bytes(content)
+    return path
 
 
 def _login_error_message(document: str) -> str | None:

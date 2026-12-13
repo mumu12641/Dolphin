@@ -5,7 +5,8 @@ import java.io.File
 internal data class BookingRuntime(
     val root: File,
     val python: File,
-    val script: File
+    val script: File,
+    val preflightScript: File
 )
 
 internal fun findBookingRuntime(resourcesDirectory: String?): BookingRuntime {
@@ -15,8 +16,9 @@ internal fun findBookingRuntime(resourcesDirectory: String?): BookingRuntime {
     val root = File(resourcesDirectory, "booking").canonicalFile
     val python = File(root, "python/python.exe")
     val script = File(root, "src/main.py")
-    require(python.isFile && script.isFile) {
+    val preflightScript = File(root, "src/preflight.py")
+    require(python.isFile && script.isFile && preflightScript.isFile) {
         "内置预约程序不完整，请重新安装 Dolphin：$root"
     }
-    return BookingRuntime(root, python, script)
+    return BookingRuntime(root, python, script, preflightScript)
 }

@@ -2,10 +2,14 @@
 
 Run it explicitly with real credentials:
 
+    conda activate dolphin-booking
     BOOKING_LIVE_TESTS=1 \
     BOOKING_TEST_USERNAME=... \
     BOOKING_TEST_PASSWORD=... \
-    .venv/bin/python -m unittest tests.test_live_auth -v
+    python -m unittest tests.test_live_auth -v
+
+Activate the environment first: pytesseract looks up ``tesseract`` on PATH,
+and only the active conda env (also reachable as ``.venv``) provides it.
 
 It only authenticates and checks the booking-site session cookie. It never
 requests a booking token, creates an order, or calls the payment endpoint.

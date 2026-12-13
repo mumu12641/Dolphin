@@ -1,5 +1,7 @@
 import logging
+import tempfile
 from base64 import b64encode
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -126,14 +128,61 @@ class AuthenticationFlowTests(TestCase):
         self.assertNotIn("LT-demo", messages)
         self.assertNotIn("ST-demo", messages)
 
-    def test_landing_429_stops_without_replaying_the_ticket(self) -> None:
-        session = self.make_session(landing_status=429)
+    def test_captcha_is_saved_with_the_recognized_text(self) -> None:
+        session = self.make_session()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("booking_assistant.auth.solve_captcha", return_value="1234"):
+                HustAuthenticator(
+                    session, self.logger, captcha_dir=directory
+                ).login(self.credentials)
+            files = list(Path(directory).glob("*-1234.gif"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_bytes(), CAPTCHA_BYTES)
+
+    def test_landing_429_is_retried_without_the_ticket(self) -> None:
+        landing = "https://pecg.hust.edu.cn/cggl/index1"
+        session = self.make_session(
+            landing_status=429,
+            landing_url=landing,
+            landing_retries=[
+                FakeResponse(
+                    status_code=200,
+                    url="https://pecg.hust.edu.cn/cggl/front/yuyuexz",
+                )
+            ],
+        )
+        delays: list[float] = []
+
+        with patch("booking_assistant.auth.solve_captcha", return_value="1234"):
+            HustAuthenticator(session, self.logger, sleep=delays.append).login(
+                self.credentials
+            )
+
+        self.assertEqual(len(session.get_calls), 4)
+        self.assertEqual(session.get_calls[3][0], landing)
+        self.assertNotIn("ticket", session.get_calls[3][0])
+        self.assertEqual(delays, [1.0])
+
+    def test_landing_429_retries_are_bounded(self) -> None:
+        landing = "https://pecg.hust.edu.cn/cggl/index1"
+        session = self.make_session(
+            landing_status=429,
+            landing_url=landing,
+            landing_retries=[
+                FakeResponse(status_code=429, url=landing),
+                FakeResponse(status_code=429, url=landing),
+            ],
+        )
+        delays: list[float] = []
 
         with patch("booking_assistant.auth.solve_captcha", return_value="1234"):
             with self.assertRaisesRegex(AuthenticationError, "429"):
-                HustAuthenticator(session, self.logger).login(self.credentials)
+                HustAuthenticator(session, self.logger, sleep=delays.append).login(
+                    self.credentials
+                )
 
-        self.assertEqual(len(session.get_calls), 3)
+        self.assertEqual(len(session.get_calls), 5)
+        self.assertEqual(delays, [1.0, 1.0])
 
     def test_missing_login_form_fields_stops_before_captcha(self) -> None:
         session = FakeSession(get_responses=[FakeResponse(text="<html></html>")])

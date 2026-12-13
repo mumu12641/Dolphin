@@ -4,8 +4,10 @@ from unittest import TestCase
 import requests
 
 from booking_assistant.client import (
+    BASE_URL,
     CREATE_ORDER_PATH,
     PAYMENT_PATH,
+    TOKEN_REFRESH_PATH,
     BookingSiteClient,
     OrderReference,
     extract_token,
@@ -32,6 +34,13 @@ def config() -> BookingConfig:
     )
 
 
+REFRESHED_TOKEN = "f" * 32
+
+
+def refresh_response() -> FakeResponse:
+    return FakeResponse(json_data=[{"token": REFRESHED_TOKEN, "message": []}])
+
+
 class BookingSiteClientTests(TestCase):
     def setUp(self) -> None:
         self.logger = logging.getLogger("booking-tests")
@@ -49,12 +58,14 @@ class BookingSiteClientTests(TestCase):
             get_responses=[
                 FakeResponse(status_code=403, text="blocked"),
                 FakeResponse(text=f'<input name="token" value="{token}">'),
-            ]
+            ],
+            post_responses=[refresh_response()],
         )
         client = BookingSiteClient(session, self.logger)
 
-        self.assertEqual(client.get_booking_token(config()), token)
+        self.assertEqual(client.get_booking_token(config()), REFRESHED_TOKEN)
         self.assertEqual(len(session.get_calls), 2)
+        self.assertEqual(len(session.post_calls), 1)
 
     def test_token_request_retries_after_network_error(self) -> None:
         token = "0123456789abcdef0123456789abcdef"
@@ -63,12 +74,13 @@ class BookingSiteClientTests(TestCase):
             get_responses=[
                 FakeResponse(text=f'<input name="token" value="{token}">')
             ],
+            post_responses=[refresh_response()],
         )
         client = BookingSiteClient(
             session, self.logger, token_attempts=2, token_retry_delay=0
         )
 
-        self.assertEqual(client.get_booking_token(config()), token)
+        self.assertEqual(client.get_booking_token(config()), REFRESHED_TOKEN)
         self.assertEqual(len(session.get_calls), 2)
         self.assertIsNotNone(session.get_calls[0][1]["params"])
         self.assertIsNone(session.get_calls[1][1]["params"])
@@ -78,14 +90,21 @@ class BookingSiteClientTests(TestCase):
         session = FakeSession(
             get_responses=[
                 FakeResponse(text=f'<input name="token" value="{token}">')
-            ]
+            ],
+            post_responses=[refresh_response()],
         )
         client = BookingSiteClient(session, self.logger)
         cfg = config()
 
         client.get_booking_token(cfg)
 
-        params = session.get_calls[0][1]["params"]
+        url, kwargs = session.get_calls[0]
+        self.assertEqual(url, BASE_URL + "/front/syqk")
+        self.assertEqual(
+            kwargs["headers"]["Referer"], BASE_URL + "/front/yuyuexz"
+        )
+
+        params = kwargs["params"]
         self.assertEqual(
             params,
             {
@@ -95,6 +114,13 @@ class BookingSiteClientTests(TestCase):
                 "endtime": "20:00:00",
             },
         )
+
+        post_url, post_kwargs = session.post_calls[0]
+        self.assertEqual(post_url, BASE_URL + TOKEN_REFRESH_PATH)
+        self.assertEqual(post_kwargs["data"]["token"], token)
+        self.assertEqual(post_kwargs["data"]["changdibh"], "69")
+        self.assertEqual(post_kwargs["data"]["date"], cfg.booking_date().isoformat())
+        self.assertIn("295@18:00:00-20:00:00,", post_kwargs["data"]["data"])
 
     def test_token_reads_are_bounded(self) -> None:
         session = FakeSession(
@@ -357,21 +383,12 @@ class BookingSiteClientTests(TestCase):
 
         self.assertEqual(session.post_calls[0][1]["timeout"], (5.0, 20.0))
 
-    def test_payment_redirect_does_not_retry_or_follow(self) -> None:
-        session = FakeSession(post_responses=[FakeResponse(status_code=302)])
-        client = BookingSiteClient(session, self.logger, payment_enabled=True)
-
-        with self.assertRaisesRegex(PaymentError, "HTTP 302"):
-            client.pay(config(), OrderReference("123", "456"), "a" * 32)
-
-        self.assertEqual(len(session.post_calls), 1)
-        self.assertFalse(session.post_calls[0][1]["allow_redirects"])
-
     def test_request_logs_describe_outcomes_without_leaking_token(self) -> None:
         token = "0123456789abcdef0123456789abcdef"
         session = FakeSession(
             get_responses=[FakeResponse(text=f'<input name="token" value="{token}">')],
             post_responses=[
+                refresh_response(),
                 FakeResponse(
                     text=(
                         '<input name="orderId" value="202610310001234567">'

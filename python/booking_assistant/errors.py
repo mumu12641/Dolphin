@@ -21,6 +21,10 @@ class AccountBlacklistedError(SiteProtocolError):
     """The booking system explicitly denied a blacklisted account."""
 
 
+class RateLimitError(SiteProtocolError):
+    """The booking site rate-limited the request (HTTP 429)."""
+
+
 class VenueUnavailableError(BookingAssistantError):
     """A requested venue is no longer available."""
 

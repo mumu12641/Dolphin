@@ -9,7 +9,7 @@ import requests
 
 from booking_assistant import cli
 from booking_assistant.client import BASE_URL, BookingSiteClient
-from booking_assistant.errors import AccountBlacklistedError, AuthenticationError, SiteProtocolError
+from booking_assistant.errors import AccountBlacklistedError, AuthenticationError, RateLimitError, SiteProtocolError
 from .helpers import FakeResponse, FakeSession
 from .test_client import config
 
@@ -73,6 +73,20 @@ class AccountAccessTests(TestCase):
         with self.assertRaises(AccountBlacklistedError):
             client.check_account_access(config())
 
+    def test_syqk_redirect_to_the_listing_with_a_token_passes(self):
+        client, session = self.client([
+            FakeResponse(status_code=302,
+                         headers={'Location': '/cggl/front/yuyuexz'}),
+            FakeResponse(url=BASE_URL + '/front/yuyuexz',
+                         text=f'<input name="token" value="{TOKEN}">'),
+        ])
+
+        client.check_account_access(config())
+
+        self.assertEqual(len(session.get_calls), 2)
+        self.assertTrue(session.get_calls[1][0].endswith('/cggl/front/yuyuexz'))
+        self.assertEqual(session.post_calls, [])
+
     def test_listing_token_is_not_treated_as_proof_of_eligibility(self):
         client, _ = self.client([FakeResponse(url=BASE_URL + '/front/yuyuexz',
             text=f'<input name="token" value="{TOKEN}">')])
@@ -92,11 +106,35 @@ class AccountAccessTests(TestCase):
         self.assertEqual(len(session.get_calls), 1)
 
     def test_server_refusal_is_not_retried_or_misreported_as_blacklist(self):
-        client, session = self.client([FakeResponse(status_code=429)])
+        client, session = self.client([FakeResponse(status_code=503)])
         with self.assertRaises(SiteProtocolError) as error:
             client.check_account_access(config())
         self.assertNotIsInstance(error.exception, AccountBlacklistedError)
         self.assertEqual(len(session.get_calls), 1)
+
+    def test_rate_limit_429_is_retried_and_succeeds(self):
+        sleeps = []
+        session = FakeSession(get_responses=[
+            FakeResponse(status_code=302, headers={'Location': '/cggl/front/yuyuexz'}),
+            FakeResponse(status_code=429),
+            FakeResponse(url=BASE_URL + '/front/yuyuexz', text=f'<input name="token" value="{TOKEN}">'),
+        ])
+        client = BookingSiteClient(session, logging.getLogger('account-check-tests'), sleep=sleeps.append)
+        client.check_account_access(config())
+        self.assertEqual(len(session.get_calls), 3)
+        self.assertEqual(sleeps, [1.5])
+        self.assertEqual(session.post_calls, [])
+
+    def test_rate_limit_429_retries_are_bounded(self):
+        sleeps = []
+        session = FakeSession(get_responses=[FakeResponse(status_code=429) for _ in range(3)])
+        client = BookingSiteClient(session, logging.getLogger('account-check-tests'), sleep=sleeps.append)
+        with self.assertRaises(RateLimitError) as error:
+            client.check_account_access(config())
+        self.assertIsInstance(error.exception, SiteProtocolError)
+        self.assertNotIsInstance(error.exception, AccountBlacklistedError)
+        self.assertEqual(len(session.get_calls), 3)
+        self.assertEqual(sleeps, [1.5, 3.0])
 
     def test_network_failure_stops_the_check(self):
         session = FakeSession(get_errors=[requests.Timeout('slow')])
@@ -114,8 +152,8 @@ class AccountAccessTests(TestCase):
 
 
 class StartupAccountCheckTests(TestCase):
-    def scenario(self, *, account_error=None, refresh_error=None, extra=(), startup_response=None,
-                 close_to_target=False, cancel_wait=False):
+    def scenario(self, *, account_error=None, startup_error=None, refresh_error=None, extra=(), startup_response=None,
+                 close_to_target=False, cancel_wait=False, login_jitter=0.0):
         events = []
         startup_session, fresh_session = MagicMock(), MagicMock()
         now = datetime(2026, 11, 19, 16, 0)
@@ -126,15 +164,19 @@ class StartupAccountCheckTests(TestCase):
             stack.enter_context(patch.object(cli, 'configure_logging', return_value=MagicMock()))
             clock = stack.enter_context(patch.object(cli, 'datetime'))
             clock.now.return_value = now
+            uniform = stack.enter_context(patch.object(cli.random, 'uniform',
+                return_value=login_jitter))
             stack.enter_context(patch.object(cli, 'next_run_at', return_value=target))
             sessions = stack.enter_context(patch.object(cli.requests, 'Session',
                 side_effect=[startup_session, fresh_session]))
             real_authenticator = cli.HustAuthenticator
             auth = stack.enter_context(patch.object(cli, 'HustAuthenticator'))
 
-            def authenticator(session, _logger):
+            def authenticator(session, _logger, **_):
                 def login(_credentials):
                     events.append('login')
+                    if session is startup_session and startup_error is not None:
+                        raise startup_error
                     if session is startup_session and startup_response is not None:
                         session.get.return_value = startup_response
                         real_authenticator(session, _logger).login(_credentials)
@@ -171,7 +213,7 @@ class StartupAccountCheckTests(TestCase):
             ])
         return SimpleNamespace(result=result, events=events, sessions=sessions, auth=auth,
             client=client, wait=wait, workflow=workflow, startup=startup_session,
-            fresh=fresh_session, target=target)
+            fresh=fresh_session, target=target, uniform=uniform)
 
     def test_blacklisted_startup_exits_before_wait_or_booking(self):
         run = self.scenario(account_error=AccountBlacklistedError('黑名单'))
@@ -270,3 +312,33 @@ class StartupAccountCheckTests(TestCase):
         self.assertEqual(run.result, 130)
         run.startup.close.assert_called_once()
         run.workflow.assert_not_called()
+
+    def test_login_time_includes_bounded_random_jitter(self):
+        run = self.scenario(login_jitter=3.0)
+        self.assertEqual(run.result, 0)
+        self.assertEqual(run.wait.call_args_list,
+                         [call(run.target - timedelta(seconds=27)), call(run.target)])
+        run.uniform.assert_called_once_with(0, cli._LOGIN_JITTER_SECONDS)
+
+    def test_startup_check_429_does_not_discard_the_scheduled_booking(self):
+        run = self.scenario(account_error=RateLimitError('账号资格检查失败：HTTP 429'))
+        self.assertEqual(run.result, 0)
+        self.assertEqual(run.events, ['login', 'check', 'wait', 'login', 'wait', 'book'])
+        self.assertEqual(run.wait.call_args_list,
+                         [call(run.target - timedelta(seconds=30)), call(run.target)])
+        run.startup.close.assert_called_once()
+        run.workflow.return_value.run.assert_called_once()
+
+    def test_check_only_reports_startup_check_429_as_failure(self):
+        run = self.scenario(account_error=RateLimitError('账号资格检查失败：HTTP 429'), extra=('--check-account',))
+        self.assertEqual(run.result, 1)
+        run.wait.assert_not_called()
+        run.workflow.assert_not_called()
+
+    def test_startup_landing_429_does_not_discard_the_scheduled_booking(self):
+        run = self.scenario(startup_error=AuthenticationError('预约系统消费登录票据失败：HTTP 429'))
+        self.assertEqual(run.result, 0)
+        self.assertEqual(run.events, ['login', 'wait', 'login', 'wait', 'book'])
+        run.client.return_value.check_account_access.assert_not_called()
+        run.startup.close.assert_called_once()
+        run.workflow.return_value.run.assert_called_once()

@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from html import unescape
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -19,6 +20,7 @@ from .errors import (
     AccountBlacklistedError,
     PaymentBlockedError,
     PaymentError,
+    RateLimitError,
     SiteProtocolError,
     VenueUnavailableError,
 )
@@ -30,6 +32,7 @@ BASE_URL = "https://pecg.hust.edu.cn/cggl"
 TOKEN_PATHS = ("/front/syqk", "/front/yuyuexz")
 CREATE_ORDER_PATH = "/front/step2"
 PAYMENT_PATH = "/front/repay"
+TOKEN_REFRESH_PATH = "/front/ajax/getsyzt"
 
 _UNAVAILABLE_MESSAGES = (
     "该时段该区域有人正在预约，暂不可预约",
@@ -98,6 +101,8 @@ class BookingSiteClient:
         payment_attempts: int = 3,
         payment_retry_delay: float = 0.5,
         payment_connect_timeout: float = 5.0,
+        check_rate_limit_attempts: int = 3,
+        check_rate_limit_delay: float = 1.5,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         prefer_ipv4()
@@ -107,10 +112,13 @@ class BookingSiteClient:
         self._timeout = timeout
         self._token_attempts = token_attempts
         self._token_retry_delay = token_retry_delay
-        # Retry only a timeout while connecting to the payment endpoint.
+        # Only connect timeouts are retried: the request provably never left
+        # this machine, so a retry cannot charge the same order twice.
         self._payment_attempts = max(1, payment_attempts)
         self._payment_retry_delay = payment_retry_delay
         self._payment_connect_timeout = payment_connect_timeout
+        self._check_rate_limit_attempts = max(1, check_rate_limit_attempts)
+        self._check_rate_limit_delay = check_rate_limit_delay
         self._sleep = sleep
 
     def check_account_access(self, config: BookingConfig) -> None:
@@ -129,7 +137,10 @@ class BookingSiteClient:
         headers = self._headers()
         headers["Referer"] = BASE_URL + "/front/yuyuexz"
         self._logger.info("正在检查账号预约资格", extra={"emoji": "🔎"})
-        for _ in range(5):
+        redirected = False
+        redirects = 0
+        rate_limit_hits = 0
+        while redirects < 5:
             try:
                 response = self._session.get(
                     url, params=params, headers=headers,
@@ -139,7 +150,22 @@ class BookingSiteClient:
                 raise SiteProtocolError("账号资格检查网络异常，请检查网络后重新启动") from exc
             document = _response_text(response)
             _raise_if_blacklisted(document)
+            if response.status_code == 429:
+                rate_limit_hits += 1
+                if rate_limit_hits < self._check_rate_limit_attempts:
+                    delay = self._check_rate_limit_delay * rate_limit_hits
+                    self._logger.warning(
+                        "账号资格检查触发限流（HTTP 429，第 %d/%d 次），%.1f 秒后重试",
+                        rate_limit_hits,
+                        self._check_rate_limit_attempts,
+                        delay,
+                        extra={"emoji": "🚦"},
+                    )
+                    self._sleep(delay)
+                    continue
+                raise RateLimitError("账号资格检查失败：HTTP 429")
             if response.status_code in (301, 302, 303, 307, 308):
+                redirects += 1
                 location = response.headers.get("Location")
                 if not location:
                     raise SiteProtocolError("账号资格检查返回了无目标地址的重定向")
@@ -151,6 +177,7 @@ class BookingSiteClient:
                         or destination.path not in allowed_paths):
                     raise SiteProtocolError("账号资格检查被跳转到登录页或未知页面，请核实登录状态")
                 # The site emits HTTP redirects; keep the session on HTTPS.
+                redirected = True
                 url = "https://pecg.hust.edu.cn" + destination.path
                 if destination.query:
                     url += "?" + destination.query
@@ -159,7 +186,12 @@ class BookingSiteClient:
             if response.status_code != 200:
                 raise SiteProtocolError(f"账号资格检查失败：HTTP {response.status_code}")
             final_path = urlparse(getattr(response, "url", "") or url).path
-            if final_path != "/cggl/front/syqk" or not extract_token(document):
+            accepted_paths = {"/cggl/front/syqk"}
+            if redirected:
+                # The site currently redirects the read-only entry to the
+                # reservation listing, which still carries a valid token.
+                accepted_paths.add("/cggl/front/yuyuexz")
+            if final_path not in accepted_paths or not extract_token(document):
                 raise SiteProtocolError(
                     f"无法确认账号预约资格：未进入正常预约页面（{final_path}），已停止本次任务"
                 )
@@ -196,11 +228,16 @@ class BookingSiteClient:
                     self._token_attempts,
                     extra={"emoji": "🌐"},
                 )
+                # The site renders the booking form (and the token step2
+                # expects) only when the listing page is the Referer; without
+                # it the read is redirected and returns an unusable token.
+                headers = self._headers()
+                headers["Referer"] = BASE_URL + "/front/yuyuexz"
                 try:
                     response = self._session.get(
                         BASE_URL + path,
                         params=params if path.endswith("syqk") else None,
-                        headers=self._headers(),
+                        headers=headers,
                         timeout=self._timeout,
                     )
                 except requests.RequestException as exc:
@@ -233,16 +270,13 @@ class BookingSiteClient:
                     raise SiteProtocolError(
                         "预约系统未接受登录会话，页面已跳转到公共场馆首页"
                     )
-                document = _response_text(response)
-                _raise_if_blacklisted(document)
-                if response.status_code == 429:
-                    raise SiteProtocolError("预约系统限流（HTTP 429），已停止读取预约凭证")
                 token = (
-                    extract_token(document)
+                    extract_token(_response_text(response))
                     if response.status_code == 200
                     else None
                 )
                 if token:
+                    token = self._refresh_form_token(config, token)
                     self._logger.info(
                         "已获取预约 token：长度 %d（内容不记录），累计耗时 %s",
                         len(token),
@@ -276,6 +310,56 @@ class BookingSiteClient:
             extra={"emoji": "❌"},
         )
         raise SiteProtocolError(f"无法从预约页面获取 token（{detail}）")
+
+    def _refresh_form_token(self, config: BookingConfig, token: str) -> str:
+        """Exchange the page token for the token /front/step2 accepts."""
+
+        booking_date = config.booking_date().isoformat()
+        venues = "".join(
+            f"{venue_id}@{config.start_time_text}-{config.end_time_text},"
+            for venue_id in config.priority_venue_ids
+        )
+        headers = self._headers()
+        headers.update(
+            {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://pecg.hust.edu.cn",
+                "Referer": BASE_URL + "/front/yuyuexz",
+                "X-Requested-With": "XMLHttpRequest",
+            }
+        )
+        try:
+            response = self._session.post(
+                BASE_URL + TOKEN_REFRESH_PATH,
+                data={
+                    "changdibh": config.stadium_id,
+                    "data": venues,
+                    "date": booking_date,
+                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "token": token,
+                },
+                headers=headers,
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            raise SiteProtocolError("刷新预约表单 token 时网络异常") from exc
+        if response.status_code != 200:
+            raise SiteProtocolError(
+                f"刷新预约表单 token 失败：HTTP {response.status_code}"
+            )
+        try:
+            payload = response.json()
+            refreshed = payload[0]["token"]
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise SiteProtocolError("刷新预约表单 token 的响应格式异常") from exc
+        if not isinstance(refreshed, str) or not refreshed:
+            raise SiteProtocolError("刷新预约表单 token 返回了空 token")
+        self._logger.info(
+            "预约表单 token 已刷新：长度 %d（内容不记录）",
+            len(refreshed),
+            extra={"emoji": "🔄"},
+        )
+        return refreshed
 
     def create_order(
         self, config: BookingConfig, venue_id: str, token: str
@@ -397,7 +481,6 @@ class BookingSiteClient:
                         "token": token,
                     },
                     timeout=timeout,
-                    allow_redirects=False,
                 )
             except requests.ConnectTimeout as exc:
                 if attempt < self._payment_attempts:

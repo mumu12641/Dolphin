@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .client import BookingSiteClient, OrderReference
@@ -25,10 +26,17 @@ class BookingWorkflow:
         config: BookingConfig,
         client: BookingSiteClient,
         logger: logging.Logger,
+        *,
+        pay_delay: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config = config
         self._client = client
         self._logger = logger
+        # A short pause after the order exists keeps the sequence from looking
+        # machine-fast to the booking system.
+        self._pay_delay = pay_delay
+        self._sleep = sleep
 
     def run(self) -> BookingOutcome | None:
         started = time.perf_counter()
@@ -81,12 +89,15 @@ class BookingWorkflow:
                 )
                 continue
             self._logger.info(
-                "%s 号场订单已创建（orderId=%s，耗时 %s），正在支付",
+                "%s 号场订单已创建（orderId=%s，耗时 %s），%.1f 秒后提交支付",
                 number,
                 mask_identifier(order.order_id),
                 elapsed_ms(order_started),
+                self._pay_delay,
                 extra={"emoji": "🧾"},
             )
+            if self._pay_delay > 0:
+                self._sleep(self._pay_delay)
 
             pay_started = time.perf_counter()
             try:

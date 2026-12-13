@@ -117,7 +117,9 @@ def _verify_runtime(root: Path) -> None:
         env.pop(name, None)
     env["PYTHONIOENCODING"] = "utf-8"
     _run([str(python), "-I", "-c",
-          "import PIL, Crypto, pytesseract, requests, booking_assistant.cli"], env=env)
+          "import PIL, Crypto, pytesseract, requests, unittest, booking_assistant.cli"], env=env)
+    _run([str(python), "-I", "-m", "unittest", "discover",
+          "-s", str(root / "src" / "tests"), "-t", str(root / "src")], env=env)
     tesseract = root / "src" / "Tesseract-OCR"
     env["TESSDATA_PREFIX"] = str(tesseract / "tessdata")
     _run([str(python), "-I", "-c",
@@ -148,8 +150,10 @@ def main() -> None:
     if not _within(output, allowed) or output == allowed.resolve():
         parser.error(f"Output must be inside {allowed}")
     source = args.source.resolve()
-    if not (source / "main.py").is_file():
+    if not (source / "main.py").is_file() or not (source / "preflight.py").is_file():
         parser.error(f"Missing Python source: {source}")
+    if not (source / "tests").is_dir():
+        parser.error(f"Missing Python tests: {source}")
     tesseract = args.tesseract.resolve()
     if not (tesseract.is_dir() or tesseract.is_file()):
         parser.error(f"Missing Tesseract runtime: {tesseract}")
@@ -169,7 +173,10 @@ def main() -> None:
         script_dir = temporary / "src"
         script_dir.mkdir()
         shutil.copy2(source / "main.py", script_dir / "main.py")
+        shutil.copy2(source / "preflight.py", script_dir / "preflight.py")
         shutil.copytree(source / "booking_assistant", script_dir / "booking_assistant",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(source / "tests", script_dir / "tests",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         _copy_tesseract(tesseract, script_dir / "Tesseract-OCR")
         _verify_runtime(temporary)
